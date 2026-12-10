@@ -3,10 +3,16 @@ pro integrate_healpix_cubes, filenames, save_file = save_file, save_path = save_
     
   compile_opt strictarr
   args = Command_Line_Args(count=nargs)
+
+  sav_exts = ['sav', 'idlsav']
+  h5_exts = ['h5', 'hd5', 'hdf5']
+  data_exts = [sav_exts, h5_exts]
+
   if nargs gt 0 then begin
     filename_path=args[0]
     name=cgrootname(filename_path,Extension=ext)
-    if (ext eq 'sav') then begin
+    wh_data_ext = where(data_exts eq ext, count_data_ext)
+    if count_data_ext gt 0 then begin
       ; Normal mode with range of obsids
       starting_index=UINT(args[1])
       ending_index=UINT(args[2])
@@ -26,7 +32,8 @@ pro integrate_healpix_cubes, filenames, save_file = save_file, save_path = save_
     endelse
   endif else if n_elements(filenames) eq 1 then begin
     name=cgrootname(filenames,Extension=ext)
-    if ext ne 'sav' and ext ne 'idlsave' then begin
+    wh_data_ext = where(data_exts eq ext, count_data_ext)
+    if count_data_ext eq 0 then begin
       ; this is a file with a list of files to run
       filelist = filenames
       
@@ -128,7 +135,13 @@ pro integrate_healpix_cubes, filenames, save_file = save_file, save_path = save_
 
     
     file_extension = (STRSPLIT(file_basename(filenames[i]), '.', /extract))[1]
-    if (file_extension eq 'sav') or (file_extension eq 'idlsave') then begin
+    wh_data_ext = where(data_exts eq file_extension, count_data_ext)
+    if count_data_ext eq 0 then message, "Warning: File " + filenames[i] + " has an unsupported file extension: " + file_extension + ". Skipping this file."
+
+    wh_sav_ext = where(sav_exts eq file_extension, count_sav_ext)
+    wh_h5_ext = where(h5_exts eq file_extension, count_h5_ext)
+
+    if count_sav_ext gt 0 then begin
       ; Restore a idl save file
       restore, filenames[i]
 
@@ -146,7 +159,7 @@ pro integrate_healpix_cubes, filenames, save_file = save_file, save_path = save_
       endelse
 
     endif else begin
-      if (file_extension eq 'h5') or (file_extension eq 'hd5') or (file_extension eq 'hdf5') then begin
+      if count_h5_ext gt 0 then begin
         ; Restore a hdf5 file
         
         file_id = H5F_OPEN(filenames[i]) ;Get file ID
@@ -214,26 +227,33 @@ pro integrate_healpix_cubes, filenames, save_file = save_file, save_path = save_
           catch, error_status
           ; if a variable is not present, skip it to avoid a return
           IF error_status eq 0 then begin
-            dataset_id = H5D_OPEN(group_id, dataset_names[var_i])
+            dataset_id = H5D_OPEN(group_id, dataset_names_pointers[var_i])
             data = H5D_READ(dataset_id)
             H5D_CLOSE, dataset_id
 
-            ; First dimension is the polarisation dimension (assumption)
-            pol_size = size(data[0], /dimensions)
+            ; Second dimension is the polarisation dimension
+            pol_size = (size(data, /dimensions))[1]
 
             ; Put the variable in the obs structure
             ; Create a temporary structure because structure tags cannot be dynamically assigned
-            temp_struct = CREATE_STRUCT(dataset_names[var_i], Ptrarr(pol_size,/allocate))
-            for pol_i=0, pol_size-1 do begin
-              *temp_struct.(dataset_names[var_i])[pol_i] = data[pol_i,*]
-            endfor
-            obs = structure_update(obs, _Extra=temp_struct)  
+            if dataset_names_pointers[var_i] ne 'vis_noise' then begin
+              ; beam integrals should be a 2 element pointer array, each pointer
+              ; is to an array with nfreq elements
+              temp_struct = CREATE_STRUCT(dataset_names_pointers[var_i], Ptrarr(pol_size,/allocate))
+              for pol_i=0, pol_size-1 do begin
+                *(temp_struct.(0))[pol_i] = data[*,pol_i]
+              endfor
+            endif else begin
+              ; vis noise needs to be a single pointer to a 2D array that is [npol, n_freq] shaped
+              temp_struct = CREATE_STRUCT(dataset_names_pointers[var_i], PTR_NEW(transpose(data)))
+            endelse
+            obs = structure_update(obs, _Extra=temp_struct)
           ENDIF
           catch, /cancel
         ENDFOR
         ; Remove temporary variable
         obs = structure_update(obs, delete_tags=1, _Extra={temp:1})  
-        
+
         ; baseline_info is a group and needs to be iterated over
         ; A temporary variable needs to be present to define the structure
         baseline_info = {temp:1}
@@ -263,7 +283,7 @@ pro integrate_healpix_cubes, filenames, save_file = save_file, save_path = save_
         ; Add baseline_info to obs structure
         obs = structure_update(obs, _Extra={baseline_info: PTR_NEW(baseline_info)})  
 
-      endif else message, "Warning: File " + filenames[i] + " has an unsupported file extension: " + file_extension + ". Skipping this file."
+      endif
     endelse
 
     if n_elements(obs) gt 0 then begin
@@ -603,7 +623,7 @@ pro integrate_healpix_cubes, filenames, save_file = save_file, save_path = save_
     beam_squared_cube = *int_struct.beam_squared_cube
     ptr_free, int_struct.beam_squared_cube
   endif
-  
+
   save, file = save_file, dirty_xx_cube, dirty_yy_cube, dirty_cube, model_xx_cube, model_yy_cube, model_cube, $
     res_xx_cube, res_yy_cube, res_cube, weights_xx_cube, weights_yy_cube, weights_cube, $
     variance_xx_cube, variance_yy_cube, variance_cube, beam_xx_cube, beam_yy_cube, beam_squared_cube, $
